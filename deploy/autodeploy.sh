@@ -88,12 +88,20 @@ run_runtime_entrypoint_check() {
 
 GIT_STATUS_DIAGNOSTIC_MAX_BYTES=512
 
+fail_git_check() {
+  local label="$1" reason="$2" details="$3"
+  # Only the public application checkout may emit raw Git diagnostics.
+  # Even a short porcelain line, warning or Trace2 event can name a private note.
+  if [[ "$label" == "second-brain" ]]; then
+    die "$label $reason; $details"
+  fi
+  die "$label $reason"
+}
+
 sanitize_git_status_diagnostic() {
   local diagnostic="$1"
 
-  # Git status output is metadata only, but normalize control characters before
-  # writing it to a CI log. The byte limit is applied to the captured value
-  # before this formatting so untrusted repository names cannot expand output.
+  # Normalizing and bounding the output does not make private paths safe to log.
   diagnostic="${diagnostic//$'\r'/ }"
   diagnostic="${diagnostic//$'\n'/ | }"
   diagnostic="${diagnostic//$'\t'/ }"
@@ -168,7 +176,8 @@ run_git_fetch() {
   rm -f -- "$output_file" "$stderr_file" || true
   [[ -n "$output" ]] || output="<empty>"
   [[ -n "$stderr" ]] || stderr="<empty>"
-  die "$label git fetch failed; exit_code=$fetch_exit; bounded_stderr=$stderr; bounded_stdout=$output; $filesystem"
+  fail_git_check "$label" "git fetch failed; exit_code=$fetch_exit" \
+    "bounded_stderr=$stderr; bounded_stdout=$output; $filesystem"
 }
 
 run_git_status_probe() {
@@ -307,7 +316,8 @@ assert_clean_main() {
     [[ -n "$fallback_stderr" ]] || fallback_stderr="<empty>"
     [[ -n "$fallback_status" ]] || fallback_status="<empty>"
     [[ -n "$fallback_trace" ]] || fallback_trace="<empty>"
-    die "$label git status failed; exit_code=$status_exit; bounded_stderr=$status_stderr; bounded_stdout=$status; trace2=$status_trace; $probe_optional_locks; $probe_fsmonitor; $probe_untracked_cache; fallback_exit=$fallback_exit; fallback_stderr=$fallback_stderr; fallback_stdout=$fallback_status; fallback_trace2=$fallback_trace"
+    fail_git_check "$label" "git status failed; exit_code=$status_exit" \
+      "bounded_stderr=$status_stderr; bounded_stdout=$status; trace2=$status_trace; $probe_optional_locks; $probe_fsmonitor; $probe_untracked_cache; fallback_exit=$fallback_exit; fallback_stderr=$fallback_stderr; fallback_stdout=$fallback_status; fallback_trace2=$fallback_trace"
   fi
 
   status="$(read_bounded_git_status_file "$status_file")" \
@@ -325,10 +335,11 @@ assert_clean_main() {
   rm -f -- "$status_file" "$status_stderr_file" "$status_trace_file" \
     || die "не удалось удалить temporary git status diagnostics $label"
   [[ -z "$status_stderr" ]] \
-    || die "$label git status returned stderr; exit_code=$status_exit; bounded_stderr=$status_stderr"
+    || fail_git_check "$label" "git status returned stderr; exit_code=$status_exit" \
+      "bounded_stderr=$status_stderr"
 
   if [[ -n "$status" ]]; then
-    die "$label dirty; автоматическая очистка запрещена; bounded_status=$status"
+    fail_git_check "$label" "dirty; автоматическая очистка запрещена" "bounded_status=$status"
   fi
 
   for marker in \

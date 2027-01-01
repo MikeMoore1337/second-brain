@@ -324,7 +324,7 @@ def _clean_state_repository(tmp_path: Path) -> Path:
     return repository
 
 
-def _clean_state_harness(tmp_path: Path) -> Path:
+def _clean_state_harness(tmp_path: Path, *, fetch: bool = False) -> Path:
     """Run the production clean-state function against an isolated fixture."""
     script = AUTODEPLOY_PATH.read_text(encoding="utf-8")
     die_start = script.index("die() {")
@@ -332,12 +332,13 @@ def _clean_state_harness(tmp_path: Path) -> Path:
     clean_start = script.index("GIT_STATUS_DIAGNOSTIC_MAX_BYTES=")
     clean_end = script.index("\n\nreset_candidate_python_environment()", clean_start)
 
+    command = "run_git_fetch" if fetch else "assert_clean_main"
     harness = tmp_path / "clean-state-harness.sh"
     harness.write_text(
         "#!/usr/bin/env bash\nset -Eeuo pipefail\n"
         f"{script[die_start:die_end]}\n"
         f"{script[clean_start:clean_end]}\n"
-        'assert_clean_main "$1" "$2"\n',
+        f'{command} "$1" "$2"\n',
         encoding="utf-8",
     )
     harness.chmod(0o755)
@@ -414,6 +415,61 @@ def test_dirty_clean_state_guard_reports_bounded_status_metadata_only(tmp_path: 
     assert "tracked.txt" in result.stderr
     assert secret_content not in result.stdout + result.stderr
     assert len(result.stderr) < 1500
+
+
+@pytest.mark.skipif(_bash_path() is None, reason="bash is required for clean-state tests")
+def test_vault_guard_rejects_changes_without_printing_note_paths(tmp_path: Path) -> None:
+    vault = _clean_state_repository(tmp_path)
+    harness = _clean_state_harness(tmp_path)
+    clean = _run_bash(harness, str(vault), "second-brain-vault")
+    assert clean.returncode == 0 and not clean.stdout and not clean.stderr
+
+    note = vault / "private-section" / "example-title.md"
+    note.parent.mkdir()
+    note.write_text("synthetic-content", encoding="utf-8")
+    (vault / "tracked.txt").write_text("synthetic-edit", encoding="utf-8")
+    before = _run_git(vault, "status", "--porcelain", "--untracked-files=all")
+    result = _run_bash(harness, str(vault), "second-brain-vault")
+    assert result.returncode != 0
+    assert result.stdout == ""
+    assert "second-brain-vault dirty" in result.stderr
+    for private in ("tracked.txt", "private-section", "example-title", "synthetic", "?? "):
+        assert private not in result.stderr
+    assert _run_git(vault, "status", "--porcelain", "--untracked-files=all") == before
+
+
+@pytest.mark.skipif(_bash_path() is None, reason="bash is required for clean-state tests")
+@pytest.mark.parametrize(("operation", "code"), [("status", 0), ("status", 73), ("fetch", 72)])
+def test_vault_git_diagnostics_hide_paths_even_on_warnings(
+    tmp_path: Path, operation: str, code: int
+) -> None:
+    vault = _clean_state_repository(tmp_path)
+    hook = tmp_path / "fake-git.sh"
+    hook.write_text(
+        "git() {\n"
+        f'  if [[ " $* " == *" {operation} "* ]]; then\n'
+        "    echo 'stderr-private-path' >&2\n"
+        '    if [[ -n "${GIT_TRACE2_EVENT-}" ]]; then\n'
+        '      echo trace-private-path > "$GIT_TRACE2_EVENT"\n'
+        "    fi\n"
+        f"    if [[ {code} != 0 ]]; then echo stdout-private-path; fi\n"
+        f"    return {code}\n"
+        "  fi\n"
+        '  command git "$@"\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    result = _run_bash(
+        _clean_state_harness(tmp_path, fetch=operation == "fetch"),
+        str(vault),
+        "second-brain-vault",
+        env={"BASH_ENV": str(hook), "SECOND_BRAIN_ROOT": str(tmp_path)},
+    )
+    assert result.returncode != 0
+    assert result.stdout == ""
+    assert f"second-brain-vault git {operation}" in result.stderr
+    assert f"exit_code={code}" in result.stderr
+    assert "private-path" not in result.stderr
 
 
 @pytest.mark.skipif(_bash_path() is None, reason="bash is required for clean-state tests")
