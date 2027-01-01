@@ -52,11 +52,15 @@ deploy/autodeploy.sh --sha <CI_SHA>
 `GIT_OPTIONAL_LOCKS=0 git status --porcelain`. Optional index locks отключены
 намеренно: production user должен доказать clean state без попытки записи
 index refresh в control checkout.
-Если `git status` сам возвращает non-zero, deploy остаётся fail-closed и
-выводит только exit code, bounded/normalized stderr, stdout/status metadata и
-bounded Git Trace2 diagnostic. Если команда успешно возвращает dirty metadata,
-deploy также останавливается и выводит только bounded porcelain status;
-содержимое файлов, credentials и environment values не читаются в output.
+Выпуск останавливается при ошибке `git status`, предупреждении в stderr
+или наличии локальных изменений. Для приватного хранилища журнал CI сообщает
+только причину остановки и, при ошибке команды, код завершения. Имена заметок
+могут попасть даже в короткий фрагмент вывода Git. Проверяйте их на сервере,
+не копируя вывод в Actions или публичные задачи.
+
+Детали диагностики доступны в CI только для открытого репозитория приложения.
+В этом случае выводятся ограниченные фрагменты stderr, stdout и Git Trace2
+или список локальных изменений в формате porcelain.
 После первичного failure выполняется ещё один read-only diagnostic probe с
 `GIT_OPTIONAL_LOCKS=0`, отключёнными `core.fsmonitor` и
 `core.untrackedCache`; его exit code, bounded output и Trace2 помогают
@@ -79,10 +83,10 @@ non-destructive repair либо `HUMAN_REQUIRED`.
 
 ## Диагностика ошибки fetch и заполненного диска
 
-Fetch control checkout и sibling vault также выполняется через bounded
-fail-closed wrapper. При ненулевом exit code в CI выводятся только
-normalized/bounded stderr/stdout и read-only `df -Pk`/`df -Pik` для
-`/srv/second-brain`; содержимое файлов и список владельцев места не читаются.
+Ошибка `git fetch` в любом из двух репозиториев останавливает выпуск.
+Для хранилища CI выводит только имя операции и код завершения. Для репозитория
+приложения дополнительно доступны ограниченные фрагменты stderr и stdout
+и результаты `df -Pk` и `df -Pik` для `/srv/second-brain`.
 Wrapper не выполняет `rm -rf`, `git gc`, `git prune`, cleanup, reset или другую
 попытку освободить место; `rm -f` используется только для удаления созданных
 им самим temporary diagnostic files. Если Git сообщает `No space left on device`, это
