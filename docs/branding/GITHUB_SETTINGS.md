@@ -2,13 +2,13 @@
 
 Файлы README и SVG доставляются через PR. **About, Topics и Social preview хранятся в настройках GitHub, а не в Git**; их нужно применять отдельно с правами администратора.
 
-## Рекомендуемое описание About
+## Описание About
 
-> Second Brain - открытая система личных знаний на Markdown: безопасное сохранение, поиск и когнитивные модели. Данные под вашим контролем.
+> Личная база знаний на Markdown и YAML. Добавляйте текст, ссылки и голосовые заметки, проверяйте изменения перед сохранением и находите связанные решения. Совместима с Obsidian.
 
 ## Topics
 
-`second-brain`, `personal-knowledge-management`, `knowledge-base`, `obsidian`, `markdown`, `zettelkasten`, `fastapi`, `python`, `react`, `privacy-first`, `self-hosted`, `cognitive-twin`.
+`second-brain`, `personal-knowledge-management`, `knowledge-base`, `obsidian`, `markdown`, `self-hosted`, `python`, `fastapi`, `react`, `sqlite`
 
 ## Homepage
 
