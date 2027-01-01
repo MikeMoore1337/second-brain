@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+
+from tests.conftest import create_vault, write_note
 
 PROJECT_ROOT = Path(__file__).parents[1]
 DEPLOY_ROOT = PROJECT_ROOT / "deploy"
@@ -336,6 +340,7 @@ def _clean_state_harness(tmp_path: Path, *, fetch: bool = False) -> Path:
     harness = tmp_path / "clean-state-harness.sh"
     harness.write_text(
         "#!/usr/bin/env bash\nset -Eeuo pipefail\n"
+        f"VAULT_CHECK_PYTHON={shlex.quote(Path(sys.executable).as_posix())}\n"
         f"{script[die_start:die_end]}\n"
         f"{script[clean_start:clean_end]}\n"
         f'{command} "$1" "$2"\n',
@@ -436,6 +441,172 @@ def test_vault_guard_rejects_changes_without_printing_note_paths(tmp_path: Path)
     for private in ("tracked.txt", "private-section", "example-title", "synthetic", "?? "):
         assert private not in result.stderr
     assert _run_git(vault, "status", "--porcelain", "--untracked-files=all") == before
+
+
+def _release_vault(tmp_path: Path) -> Path:
+    vault = create_vault(_clean_state_repository(tmp_path))
+    config = vault / "second-brain.yaml"
+    config.write_text(
+        config.read_text(encoding="utf-8").replace("00 Inbox", "Notes/Входящие"), encoding="utf-8"
+    )
+    (vault / "Notes").mkdir()
+    (vault / "00 Inbox").rename(vault / "Notes" / "Входящие")
+    _run_git(vault, "add", "--", "second-brain.yaml")
+    _run_git(vault, "commit", "-m", "configure synthetic vault")
+    return vault
+
+
+def test_web_release_preserves_untracked_notes_and_rejects_them_in_app(tmp_path: Path) -> None:
+    vault = _release_vault(tmp_path)
+    harness = _clean_state_harness(tmp_path)
+    notes = [
+        write_note(vault, f"{area}/Новая папка/Тест [1] $.MD", "synthetic-body")
+        for area in (
+            "Notes/Входящие",
+            "10 Projects",
+            "20 Areas",
+            "30 Resources",
+            "40 Zettelkasten",
+            "90 Archive",
+        )
+    ]
+    before = _run_git(vault, "status", "--porcelain", "--untracked-files=all")
+    assert before.count("?? ") == len(notes)
+    index = (vault / ".git/index").read_bytes()
+    head = _run_git(vault, "rev-parse", "HEAD")
+    identity = [(note.stat().st_ino, note.stat().st_mtime_ns) for note in notes]
+
+    for _ in range(2):
+        check = _run_bash(harness, str(vault), "second-brain-vault")
+        assert check.returncode == 0 and not check.stdout and not check.stderr
+    app = _run_bash(harness, str(vault), "second-brain")
+    assert app.returncode != 0 and "second-brain dirty" in app.stderr
+    assert (vault / ".git/index").read_bytes() == index
+    assert _run_git(vault, "rev-parse", "HEAD") == head
+    assert _run_git(vault, "status", "--porcelain", "--untracked-files=all") == before
+    assert [(n.stat().st_ino, n.stat().st_mtime_ns) for n in notes] == identity
+    assert all(n.read_text(encoding="utf-8") == "synthetic-body" for n in notes)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "root.md",
+        "00 Inbox/stale-default.md",
+        "_attachments/file.md",
+        "_templates/file.md",
+        "10 Projects/.private/file.md",
+        "10 Projects/file.txt",
+        "staged",
+        "tracked",
+        "deleted",
+        "operation",
+        "branch",
+        "symlink",
+        "hardlink",
+        "newline",
+    ],
+)
+def test_web_release_rejects_other_vault_changes_and_hides_paths(
+    tmp_path: Path, change: str
+) -> None:
+    vault = _release_vault(tmp_path)
+    note = write_note(vault, "40 Zettelkasten/local.md", "synthetic-body")
+    if change == "staged":
+        _run_git(vault, "add", "--", "40 Zettelkasten/local.md")
+    elif change == "tracked":
+        _run_git(vault, "add", "--", "40 Zettelkasten/local.md")
+        _run_git(vault, "commit", "-m", "synthetic tracked fixture")
+        note.write_text("synthetic-edit", encoding="utf-8")
+    elif change == "deleted":
+        (vault / "tracked.txt").unlink()
+    elif change == "operation":
+        (vault / ".git/index.lock").touch()
+    elif change == "branch":
+        _run_git(vault, "switch", "-c", "other")
+    elif change in {"symlink", "hardlink", "newline"}:
+        if os.name == "nt":
+            pytest.skip("POSIX filesystem fixture")
+        if change == "symlink":
+            note.with_name("link.md").symlink_to(tmp_path / "outside")
+        elif change == "hardlink":
+            (tmp_path / "outside").hardlink_to(note)
+        else:
+            note.with_name("extra\nname.md").touch()
+    else:
+        write_note(vault, change, "synthetic-other")
+
+    result = _run_bash(_clean_state_harness(tmp_path), str(vault), "second-brain-vault")
+    assert result.returncode != 0 and not result.stdout
+    expected = {
+        "operation": "незавершённую Git operation: index.lock",
+        "branch": "должен находиться на branch main",
+    }.get(change, "second-brain-vault dirty")
+    assert expected in result.stderr
+    assert all(s not in result.stderr for s in ("local.md", "synthetic", "?? ", "40 Zettelkasten"))
+    if "." in change:
+        assert change not in result.stderr
+
+
+@pytest.mark.parametrize("suffix", ["", r"\0\0", r"\0!! private.md\0"])
+def test_vault_guard_rejects_malformed_status(tmp_path: Path, suffix: str) -> None:
+    vault = _release_vault(tmp_path)
+    write_note(vault, "40 Zettelkasten/private.md", "synthetic")
+    hook = tmp_path / "incomplete.sh"
+    hook.write_text(
+        "git() {\n"
+        '  if [[ " $* " == *" status "* ]]; then\n'
+        f"    printf '?? 40 Zettelkasten/private.md{suffix}'\n"
+        "    return 0\n"
+        "  fi\n"
+        '  command git "$@"\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    result = _run_bash(
+        _clean_state_harness(tmp_path),
+        str(vault),
+        "second-brain-vault",
+        env={"BASH_ENV": str(hook)},
+    )
+    assert result.returncode != 0 and "second-brain-vault dirty" in result.stderr
+    assert "private.md" not in result.stdout + result.stderr
+
+
+def test_vault_guard_checks_records_beyond_diagnostic_limit(tmp_path: Path) -> None:
+    vault = _release_vault(tmp_path)
+    for i in range(12):
+        write_note(vault, f"10 Projects/{'x' * 64}-{i}.md", "synthetic")
+    harness = _clean_state_harness(tmp_path)
+    assert _run_bash(harness, str(vault), "second-brain-vault").returncode == 0
+    write_note(vault, "90 Archive/private.txt", "synthetic")
+    status = _run_git(vault, "status", "--porcelain", "-z", "--untracked-files=all")
+    assert status.index("private.txt") > 512
+    blocked = _run_bash(harness, str(vault), "second-brain-vault")
+    assert blocked.returncode != 0 and "second-brain-vault dirty" in blocked.stderr
+    assert "private.txt" not in blocked.stdout + blocked.stderr
+
+
+@pytest.mark.parametrize("fail", ["", "doctor", "vault validate"])
+def test_release_hides_cli_paths_and_honors_failures(tmp_path: Path, fail: str) -> None:
+    script = AUTODEPLOY_PATH.read_text(encoding="utf-8")
+    checks = script[script.index('  "$CANDIDATE_ENTRYPOINT" --env-file') :]
+    harness = tmp_path / "validation.sh"
+    harness.write_text(
+        "set -Eeuo pipefail\n"
+        'die() { echo "$*" >&2; exit 1; }\n'
+        "CANDIDATE_ENTRYPOINT=check_cli\nRUNTIME_ENV=fixture\n"
+        "check_cli() {\n"
+        "  shift 2\n"
+        "  echo private-name.md; echo private-warning >&2\n"
+        '  [[ "$*" != "$FAIL" ]]\n'
+        "}\n" + checks.split("\n)", 1)[0] + "\n",
+        encoding="utf-8",
+    )
+    result = _run_bash(harness, env={"FAIL": fail})
+    assert (result.returncode != 0) == bool(fail)
+    assert fail in result.stderr
+    assert "private" not in result.stdout + result.stderr
 
 
 @pytest.mark.skipif(_bash_path() is None, reason="bash is required for clean-state tests")

@@ -36,8 +36,8 @@ deploy/autodeploy.sh --sha <CI_SHA>
        +-> immutable releases/<SHA> worktree
        +-> recovery-pre-build gate + bounded Python environment reset
        +-> uv sync --locked + exact direct runtime entrypoint gate
-       +-> npm ci/check/build/PWA QA
        +-> doctor + vault validate
+       +-> npm ci/check/build/PWA QA
        +-> final candidate/env/baseline integrity gates
        +-> sudo root-owned release-control helper
        +-> current symlink switch + direct application process restart
@@ -45,18 +45,34 @@ deploy/autodeploy.sh --sha <CI_SHA>
        +-> bounded rollback при post-activation failure
 ```
 
-## Диагностика clean-state guard
+## Личные заметки при выпуске приложения
 
-До любого `fetch`, fast-forward, candidate creation или activation autodeploy
-проверяет control-checkout и sibling vault через
-`GIT_OPTIONAL_LOCKS=0 git status --porcelain`. Optional index locks отключены
-намеренно: production user должен доказать clean state без попытки записи
-index refresh в control checkout.
-Выпуск останавливается при ошибке `git status`, предупреждении в stderr
-или наличии локальных изменений. Для приватного хранилища журнал CI сообщает
-только причину остановки и, при ошибке команды, код завершения. Имена заметок
-могут попасть даже в короткий фрагмент вывода Git. Проверяйте их на сервере,
-не копируя вывод в Actions или публичные задачи.
+До `fetch` и после обновления служебной копии приложения скрипт проверяет оба
+репозитория с `GIT_OPTIONAL_LOCKS=0`. Для приложения обязательна чистая рабочая
+копия. В `second-brain-vault` допустимы только локальные заметки, которые Git
+показывает как неотслеживаемые (`??`). Оставьте их на месте. Для выпуска
+не нужно перемещать заметки, добавлять их в индекс или менять `.gitignore`.
+
+Скрипт проверяет все записи `git status --porcelain=v1 -z --untracked-files=all`.
+Допускаются обычные файлы `.md` без привязки к регистру, в том числе во
+вложенных каталогах. Разделы `inbox`, `projects`, `areas`, `resources`,
+`zettelkasten` и `archive` определяются по `second-brain.yaml` с помощью
+парсера действующей версии приложения. Для этой проверки достаточно имени и
+метаданных файла. Шаблоны, вложения, скрытые пути, ссылки, файлы с несколькими
+жёсткими ссылками и файлы за пределами разделов заметок исключение не получают.
+
+Изменения отслеживаемых файлов или индекса, другие неотслеживаемые файлы,
+ошибки и предупреждения Git, незавершённые операции и расхождение `main`
+с `origin/main` хранилища останавливают выпуск. Проверки `doctor` и
+`vault validate` остаются обязательными и учитывают локальные заметки.
+Вывод этих команд скрыт, так как даже предупреждение может содержать личные
+данные. В публичный журнал попадает только причина остановки. Подробности
+проверяйте на сервере, не копируя их в Actions или публичные задачи.
+
+Исключение действует только для автовыпуска приложения. Для
+[Vault Git Sync](vault-sync.md) по-прежнему нужна полностью чистая рабочая копия.
+
+## Диагностика clean-state guard
 
 Детали диагностики доступны в CI только для открытого репозитория приложения.
 В этом случае выводятся ограниченные фрагменты stderr, stdout и Git Trace2
@@ -284,12 +300,12 @@ SHA. Если candidate проходит strict classifier, ручной VPS cle
   самостоятельно.
 - Если к моменту запуска `origin/main` уже новее CI SHA, старый deploy успешно
   пропускается вместо отката production назад.
-- `second-brain-vault` автоматически не обновляется. Он обязан быть clean и
-  иметь `main == origin/main`; иначе deploy останавливается.
+- Для `second-brain-vault` обязательны `main == origin/main` и отсутствие
+  локальных изменений за исключением описанных выше личных заметок.
 - Если vault нужно обновить после push в его `main`, owner использует отдельный
-  [Vault Git Sync & Backup v1](vault-sync.md) exact-SHA workflow. Autodeploy
-  остаётся application release operation: он только проверяет vault и не
-  выполняет его fetch/fast-forward или backup.
+  [Vault Git Sync & Backup v1](vault-sync.md) exact-SHA workflow. Автовыпуск
+  выполняет `git fetch --no-tags origin main` для сравнения версий хранилища.
+  Его рабочая копия, локальная ветка и индекс остаются без изменений.
 - Изменение tracked `deploy/caddy` или `deploy/root` между active и candidate
   release по-прежнему безусловно блокирует autodeploy до owner-managed
   integration.
