@@ -390,8 +390,11 @@ stat -c '%A %a %U:%G %n' /srv/second-brain/second-brain-vault
 
 ### Git state
 
-Для обоих repositories ожидаются branch `main`, чистый worktree, отсутствие
-незавершённой Git operation и синхронизированный `origin/main`:
+Для ручной процедуры ниже в обоих репозиториях нужны чистая рабочая копия,
+ветка `main`, синхронизированная с `origin/main`, и отсутствие незавершённых
+операций Git. При [автоматическом выпуске приложения](autodeploy.md#личные-заметки-при-выпуске-приложения)
+локальные неотслеживаемые Markdown-заметки в разделах хранилища могут оставаться
+на месте. Вывод `git status` для хранилища проверяйте только в закрытом терминале.
 
 ```bash
 git -C /srv/second-brain/second-brain symbolic-ref --quiet --short HEAD

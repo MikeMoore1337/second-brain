@@ -209,19 +209,65 @@ run_git_status_probe() {
     "$probe_name" "$output"
 }
 
-assert_clean_main() {
+# The active release already has the production manifest parser. Never import
+# from the vault or read a note body to decide whether it is local data.
+vault_has_only_local_notes() {
+  "$VAULT_CHECK_PYTHON" -I -B - "$1" "$2" >/dev/null 2>&1 <<'PY'
+import stat
+import sys
+from pathlib import Path, PurePosixPath
+
+from second_brain.adapters.vault.manifest import load_manifest
+
+root, status_file = map(Path, sys.argv[1:])
+*records, tail = status_file.read_bytes().split(b"\0")
+if tail or not records or any(not rec.startswith(b"?? ") for rec in records):
+    sys.exit(1)
+
+config = root / "second-brain.yaml"
+if root.is_symlink() or not stat.S_ISREG(config.lstat().st_mode):
+    sys.exit(1)
+manifest = load_manifest(config).manifest
+if manifest is None:
+    sys.exit(1)
+paths = manifest.paths
+content = (
+    paths.inbox, paths.projects, paths.areas, paths.resources, paths.zettelkasten, paths.archive
+)
+for record in records:
+    name = record[3:].decode("utf-8")
+    rel = PurePosixPath(name)
+    if (
+        rel.is_absolute() or rel.as_posix() != name or rel.suffix.casefold() != ".md"
+        or "\\" in name or any(ord(c) < 32 or ord(c) == 127 for c in name)
+        or any(part.startswith(".") for part in rel.parts)
+        or not any(area in rel.parents for area in content)
+        or rel.is_relative_to(paths.templates) or rel.is_relative_to(paths.attachments)
+    ):
+        sys.exit(1)
+    current = root
+    for part in rel.parts[:-1]:
+        current /= part
+        if not stat.S_ISDIR(current.lstat().st_mode):
+            sys.exit(1)
+    info = (current / rel.name).lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        sys.exit(1)
+PY
+}
+
+assert_release_status() {
   local path="$1"
   local label="$2"
-  local branch status status_stderr status_trace status_exit
+  local status status_stderr status_trace status_exit
   local fallback_status fallback_stderr fallback_trace fallback_exit
   local probe_optional_locks probe_fsmonitor probe_untracked_cache
   local status_file status_stderr_file status_trace_file
   local fallback_status_file fallback_stderr_file fallback_trace_file
-  local marker marker_path
-
-  branch="$(git -C "$path" symbolic-ref --quiet --short HEAD 2>/dev/null)" \
-    || die "$label находится в detached HEAD"
-  [[ "$branch" == "main" ]] || die "$label должен находиться на branch main"
+  local -a status_options=()
+  if [[ "$label" == "second-brain-vault" ]]; then
+    status_options=(-z --ignore-submodules=none)
+  fi
 
   # Keep Git output outside shell variables until it has been byte-bounded. The
   # diagnostic files are ephemeral and never point into either production
@@ -234,11 +280,33 @@ assert_clean_main() {
     || die "не удалось подготовить bounded git status trace $label"
   if GIT_OPTIONAL_LOCKS=0 GIT_TRACE2_CONFIG_PARAMS= GIT_TRACE2_ENV_VARS= \
     GIT_TRACE2_EVENT="$status_trace_file" \
-    git -C "$path" status --porcelain=v1 --untracked-files=all \
+    git -C "$path" status --porcelain=v1 --untracked-files=all "${status_options[@]}" \
       >"$status_file" 2>"$status_stderr_file"; then
     status_exit=0
   else
     status_exit=$?
+  fi
+
+  # Never truncate the private decision to the public diagnostic byte limit.
+  # Do not run probes or pass private paths through shell variables or logs.
+  if [[ "$label" == "second-brain-vault" ]]; then
+    local reason=""
+    if (( status_exit != 0 )); then
+      reason="git status failed; exit_code=$status_exit"
+    elif [[ ! -r "$status_file" || ! -r "$status_stderr_file" ]]; then
+      reason="git status capture failed"
+    elif [[ -s "$status_stderr_file" ]]; then
+      reason="git status returned stderr; exit_code=$status_exit"
+    elif [[ -s "$status_file" ]] && ! vault_has_only_local_notes "$path" "$status_file"; then
+      reason="dirty; автоматическая очистка запрещена"
+    fi
+    rm -f -- "$status_file" "$status_stderr_file" "$status_trace_file" \
+      || die "не удалось удалить temporary git status diagnostics $label"
+    [[ -z "$reason" ]] || die "$label $reason"
+    return 0
+  fi
+
+  if (( status_exit != 0 )); then
     status="$(read_bounded_git_status_file "$status_file")" \
       || {
         rm -f -- "$status_file" "$status_stderr_file" "$status_trace_file" \
@@ -341,6 +409,16 @@ assert_clean_main() {
   if [[ -n "$status" ]]; then
     fail_git_check "$label" "dirty; автоматическая очистка запрещена" "bounded_status=$status"
   fi
+}
+
+assert_clean_main() {
+  local path="$1" label="$2"
+  local branch marker marker_path
+
+  branch="$(git -C "$path" symbolic-ref --quiet --short HEAD 2>/dev/null)" \
+    || die "$label находится в detached HEAD"
+  [[ "$branch" == "main" ]] || die "$label должен находиться на branch main"
+  assert_release_status "$path" "$label"
 
   for marker in \
     MERGE_HEAD \
@@ -549,6 +627,11 @@ exec 9>"$LOCK_FILE"
 flock -n 9 || die "другой production deploy уже выполняется"
 
 assert_clean_main "$APP_ROOT" "second-brain"
+PREVIOUS_SHA="$(read_current_sha)"
+ACTIVE_VENV="$RELEASES_ROOT/$PREVIOUS_SHA/.venv"
+[[ ! -L "$ACTIVE_VENV" && ! -L "$ACTIVE_VENV/bin" && -x "$ACTIVE_VENV/bin/python" ]] \
+  || die "интерпретатор действующей версии недоступен для проверки хранилища"
+VAULT_CHECK_PYTHON="$ACTIVE_VENV/bin/python"
 assert_clean_main "$VAULT_ROOT" "second-brain-vault"
 
 run_git_fetch "$APP_ROOT" "second-brain"
@@ -580,9 +663,9 @@ git -C "$APP_ROOT" merge --ff-only origin/main
   || die "control checkout не обновился до exact CI SHA"
 assert_clean_main "$APP_ROOT" "second-brain"
 
-LOCAL_VAULT_SHA="$(git -C "$VAULT_ROOT" rev-parse --verify 'refs/heads/main^{commit}')" \
+LOCAL_VAULT_SHA="$(git -C "$VAULT_ROOT" rev-parse --verify 'refs/heads/main^{commit}' 2>/dev/null)" \
   || die "local main second-brain-vault недоступен"
-ORIGIN_VAULT_SHA="$(git -C "$VAULT_ROOT" rev-parse --verify 'refs/remotes/origin/main^{commit}')" \
+ORIGIN_VAULT_SHA="$(git -C "$VAULT_ROOT" rev-parse --verify 'refs/remotes/origin/main^{commit}' 2>/dev/null)" \
   || die "origin/main second-brain-vault недоступен"
 [[ "$LOCAL_VAULT_SHA" == "$ORIGIN_VAULT_SHA" ]] \
   || die "second-brain-vault не синхронизирован с origin/main; autodeploy его не обновляет"
@@ -593,7 +676,7 @@ assert_clean_main "$VAULT_ROOT" "second-brain-vault"
 run_env_preflight \
   || die "production env preflight failed before candidate creation"
 
-PREVIOUS_SHA="$(read_current_sha)"
+[[ "$(read_current_sha)" == "$PREVIOUS_SHA" ]] || die "current изменился во время проверки"
 if [[ "$PREVIOUS_SHA" == "$TARGET_SHA" ]]; then
   /usr/bin/systemctl is-active --quiet second-brain-web.service \
     || die "release уже active, но systemd service не active"
@@ -645,8 +728,11 @@ fi
   uv run --python 3.14 --no-sync python -m compileall \
     -q -f --invalidation-mode checked-hash src
   CANDIDATE_ENTRYPOINT="$CANDIDATE_RELEASE/.venv/bin/second-brain"
-  "$CANDIDATE_ENTRYPOINT" --env-file "$RUNTIME_ENV" doctor
-  "$CANDIDATE_ENTRYPOINT" --env-file "$RUNTIME_ENV" vault validate
+  # Even a successful validation may print warnings containing private paths.
+  "$CANDIDATE_ENTRYPOINT" --env-file "$RUNTIME_ENV" doctor >/dev/null 2>&1 \
+    || die "doctor завершился с ошибкой"
+  "$CANDIDATE_ENTRYPOINT" --env-file "$RUNTIME_ENV" vault validate >/dev/null 2>&1 \
+    || die "vault validate завершился с ошибкой"
 )
 
 (
